@@ -1,0 +1,94 @@
+name: kodak
+
+x-app-build: &app_build
+  context: .
+  dockerfile: Dockerfile
+  target: runtime
+  args:
+    INSTALL_LOCAL_CHROME: "${INSTALL_LOCAL_CHROME:-true}"
+
+services:
+  app:
+    # Pin amd64 so Puppeteer’s Chrome matches the image (avoids arm/x86 ELF issues on Apple Silicon).
+    platform: linux/amd64
+    build:
+      <<: *app_build
+    image: kodak:app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+      # Override host .env so Storage URLs match the published nginx port
+      APP_URL: "http://localhost:${APP_PORT:-8080}"
+    volumes:
+      - kodak-storage:/var/www/html/storage
+      - kodak-database:/var/www/html/database
+    networks:
+      - kodak
+    healthcheck:
+      test: ["CMD-SHELL", "php /var/www/html/artisan --version >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  nginx:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: nginx
+    image: kodak:nginx
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:80"
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - kodak
+
+  worker:
+    platform: linux/amd64
+    build:
+      <<: *app_build
+    image: kodak:app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_HOST: redis
+      # Override host .env so Storage URLs match the published nginx port
+      APP_URL: "http://localhost:${APP_PORT:-8080}"
+    command:
+      - php
+      - /var/www/html/artisan
+      - queue:work
+      - --sleep=3
+      - --tries=3
+      - --max-time=3600
+    volumes:
+      - kodak-storage:/var/www/html/storage
+      - kodak-database:/var/www/html/database
+    depends_on:
+      app:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - kodak
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - kodak
+
+volumes:
+  kodak-storage:
+  kodak-database:
+
+networks:
+  kodak:
+    driver: bridge

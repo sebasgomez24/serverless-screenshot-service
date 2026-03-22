@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Kodak hackathon — S3 frontend + data, CloudFront, Lambda capture, EC2 Puppeteer worker.
+
+Parameters:
+  ArtifactBucketName:
+    Type: String
+    Description: S3 bucket that holds lambda.zip and worker.tar.gz (create before deploy; not managed by this stack).
+  LambdaArtifactKey:
+    Type: String
+    Default: lambda.zip
+    Description: Key in the artifact bucket for the Lambda deployment package.
+  WorkerArtifactKey:
+    Type: String
+    Default: worker.tar.gz
+    Description: Key in the artifact bucket for the EC2 worker tarball.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the worker (e.g. default VPC).
+  WorkerSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet for the worker (needs internet for npm/apt and screenshots).
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    Description: EC2 instance type (needs RAM for Chromium).
+  KeyPairName:
+    Type: String
+    Default: ''
+    Description: Optional EC2 key pair for SSH debugging (leave empty to disable SSH).
+
+  WorkerAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64
+
+Conditions:
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, '']]
+
+Resources:
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-oac'
+        Description: OAC for Kodak S3 origins
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  CaptureFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: KodakDataBucketJobsWrite
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource: !Sub '${DataBucket.Arn}/jobs/*'
+
+  CaptureFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-capture'
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt CaptureFunctionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          DATA_BUCKET_NAME: !Ref DataBucket
+      Code:
+        S3Bucket: !Ref ArtifactBucketName
+        S3Key: !Ref LambdaArtifactKey
+
+  CaptureFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      TargetFunctionArn: !GetAtt CaptureFunction.Arn
+      Cors:
+        AllowOrigins:
+          - '*'
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - content-type
+        MaxAge: 86400
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Kodak worker egress
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+
+  WorkerSecurityGroupSsh:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasKeyPair
+    Properties:
+      GroupId: !Ref WorkerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: 0.0.0.0/0
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: KodakWorkerS3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${DataBucket.Arn}/jobs/*'
+                  - !Sub '${DataBucket.Arn}/screenshots/*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${ArtifactBucketName}/*'
+
+  WorkerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WorkerRole
+
+  WorkerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref WorkerAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref WorkerInstanceProfile
+      SubnetId: !Ref WorkerSubnetId
+      SecurityGroupIds:
+        - !Ref WorkerSecurityGroup
+      KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref 'AWS::NoValue']
+      UserData: !Base64
+        Fn::Sub: |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf -y install nodejs npm chromium aws-cli tar gzip
+          mkdir -p /opt/kodak-worker
+          aws configure set region ${AWS::Region}
+          aws s3 cp "s3://${ArtifactBucketName}/${WorkerArtifactKey}" /tmp/worker.tar.gz
+          tar xzf /tmp/worker.tar.gz -C /opt/kodak-worker
+          cd /opt/kodak-worker
+          export PUPPETEER_SKIP_DOWNLOAD=1
+          npm ci --omit=dev
+          cat >/etc/kodak-worker.env <<EOF
+          DATA_BUCKET_NAME=${DataBucket}
+          AWS_REGION=${AWS::Region}
+          PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+          POLL_INTERVAL_MS=5000
+          EOF
+          cp /opt/kodak-worker/kodak-worker.service /etc/systemd/system/kodak-worker.service
+          systemctl daemon-reload
+          systemctl enable --now kodak-worker
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn:
+      - FrontendBucket
+      - DataBucket
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} Kodak'
+        HttpVersion: http2and3
+        DefaultRootObject: index.html
+        Origins:
+          - Id: FrontendOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig: {}
+          - Id: ScreenshotsOrigin
+            DomainName: !GetAtt DataBucket.RegionalDomainName
+            OriginPath: /screenshots
+            OriginAccessControlId: !GetAtt CloudFrontOAC.Id
+            S3OriginConfig: {}
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+            Cookies: none
+        CacheBehaviors:
+          - PathPattern: '*.png'
+            TargetOriginId: ScreenshotsOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            ForwardedValues:
+              QueryString: false
+              Cookies: none
+        PriceClass: PriceClass_100
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn:
+                  Fn::Sub:
+                    - 'arn:aws:cloudfront::${Account}:distribution/${DistId}'
+                    - Account: !Ref 'AWS::AccountId'
+                      DistId: !GetAtt CloudFrontDistribution.Id
+
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontReadScreenshots
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${DataBucket.Arn}/screenshots/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn:
+                  Fn::Sub:
+                    - 'arn:aws:cloudfront::${Account}:distribution/${DistId}'
+                    - Account: !Ref 'AWS::AccountId'
+                      DistId: !GetAtt CloudFrontDistribution.Id
+
+Outputs:
+  CloudFrontDomainName:
+    Description: CloudFront domain (HTTPS). Static site at / ; PNGs at /<job_id>.png
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDomain'
+  FrontendBucketName:
+    Description: Upload web/static (index.html) here
+    Value: !Ref FrontendBucket
+  DataBucketName:
+    Description: Jobs and screenshots bucket
+    Value: !Ref DataBucket
+  CaptureFunctionUrl:
+    Description: 'POST JSON with url field; response includes job_id'
+    Value: !GetAtt CaptureFunctionUrl.FunctionUrl
+  WorkerInstanceId:
+    Description: EC2 worker instance id
+    Value: !Ref WorkerInstance

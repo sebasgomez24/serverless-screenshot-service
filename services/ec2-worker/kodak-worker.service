@@ -1,0 +1,13 @@
+[Unit]
+Description=Kodak screenshot worker
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/kodak-worker.env
+ExecStart=/usr/bin/node /opt/kodak-worker/worker.mjs
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

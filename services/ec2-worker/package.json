@@ -1,0 +1,12 @@
+{
+  "name": "kodak-ec2-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
+    "puppeteer-core": "^24.0.0"
+  }
+}
